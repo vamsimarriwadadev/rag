@@ -1,33 +1,49 @@
-from qdrant_client import models
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from langchain_core.messages import HumanMessage, SystemMessage
-from rag.utils.models import StandardResponse
-from rag.core.qdrant_config import client as qdrant_client
+from langfuse import observe, propagate_attributes
 from rag.core.groq_config import llm
 from rag.config.configuration import config
 from rag.config.prompts import system_prompt
+from rag.core.langfuse_handler import langfuse, get_langfuse_handler
+from rag.routers.querying.helpers import retrieve_documents
 
 router = APIRouter()
 model_name = config.embedding_model
 collection_name = "pdf_chunks"
 
-@router.get('/search')
-def search(query: str):
-    try:
-        search_result = qdrant_client.query_points(
-            collection_name=collection_name,
-            query=models.Document(text=query, model=model_name)
-        ).points
+
+@observe(name="rag-query-stream")
+async def process_stream_query(websocket: WebSocket, query: str):
+    with propagate_attributes(
+        tags=["querying", "rag", "stream"],
+        environment=config.environment
+    ):
+        retrieved_docs, context = retrieve_documents(query)
         
-        return StandardResponse(
-            status="success",
-            response="Data searched successfully",
-            data={
-                "search_result": search_result
-            }
-        )
-    except Exception as e:
-        return StandardResponse(status="error", response=str(e), data=None)
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=f"Context: {context}\n\nQuestion: {query}\n\nAnswer:")
+        ]
+        
+        handler = get_langfuse_handler()
+        full_response = []
+        
+        async for chunk in llm.astream(messages, config={"callbacks": [handler]}):
+            if chunk.content:
+                full_response.append(chunk.content)
+                await websocket.send_text(chunk.content)
+                
+        await websocket.send_text("[DONE]")
+        
+        answer_text = "".join(full_response)
+        try:
+            langfuse.update_current_span(
+                input={"query": query},
+                output={"answer": answer_text},
+                metadata={"retrieved_doc_count": len(retrieved_docs), "llm_model": config.llm_model}
+            )
+        except Exception:
+            pass
 
 
 @router.websocket('/search_stream')
@@ -36,26 +52,7 @@ async def search_stream(websocket: WebSocket):
     try:
         while True:
             query = await websocket.receive_text()
-            
-            # Retrieve your documents
-            retrieved_docs = qdrant_client.query_points(
-                collection_name=collection_name,
-                query=models.Document(text=query, model=model_name)
-            ).points
-            context = "\n\n".join([doc.payload['page_content'] for doc in retrieved_docs])
-            
-            # Prepare messages using LangChain message objects
-            messages = [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=f"Context: {context}\n\nQuestion: {query}\n\nAnswer:")
-            ]
-            
-            # Stream directly using astream
-            async for chunk in llm.astream(messages):
-                if chunk.content:
-                    await websocket.send_text(chunk.content)
-            
-            await websocket.send_text("[DONE]")
+            await process_stream_query(websocket, query)
             
     except WebSocketDisconnect:
         print("WebSocket client disconnected.")
